@@ -4,7 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack, aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, AsyncGenerator, Callable, Literal
+from typing import Any, AsyncGenerator, Awaitable, Callable, Literal
 from datetime import timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
@@ -17,7 +17,7 @@ from ..exception import (
     ContentBlockedPhase,
     ModelGenerationError,
 )
-from ..model import ChatResponse
+from ..model import ChatModelBase, ChatResponse
 from .._logging import logger
 
 
@@ -25,6 +25,33 @@ _ModelAttempts = AsyncGenerator[
     ChatResponse | AsyncGenerator[ChatResponse, None],
     None,
 ]
+
+
+async def _token_boundary(
+    model: ChatModelBase,
+    size: int,
+    reaches_limit: Callable[[int], Awaitable[bool]],
+) -> int:
+    """Find the rightmost suffix that reaches the token limit."""
+    # The built-in estimate only adds bytes and fixed media costs.
+    # Custom counters may be non-monotonic: keep their probe order.
+    counter = getattr(model.count_tokens, "__func__", None)
+    monotonic = counter is ChatModelBase.count_tokens
+    low, high, step = size - 1, size, 1
+    while low >= 0 and not await reaches_limit(low):
+        high = low
+        low = max(-1, low - step)
+        if monotonic:
+            step *= 2
+
+    # -1 is the sentinel for no suffix reaching the budget.
+    while high - low > 1:
+        mid = (low + high) // 2
+        if await reaches_limit(mid):
+            low = mid
+        else:
+            high = mid
+    return low
 
 
 def _model_retry_action(

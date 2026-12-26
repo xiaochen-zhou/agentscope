@@ -62,6 +62,7 @@ from ._utils import (
     _recover_model_stream,
     _resolve_timezone,
     _stream_through_middleware,
+    _token_boundary,
 )
 from .._logging import logger
 from .._utils._common import (
@@ -3658,18 +3659,15 @@ class Agent:
                 UserMsg("user", self.state.summary),
             )
 
-        msg_index = len(self.state.context) - 1
-        while msg_index >= 0:
-            # Count the tokens when msgs after msg_index are reserved
-            reserved_tokens = await self.model.count_tokens(
-                system_msg + self.state.context[msg_index:],
+        async def msg_limit(index: int) -> bool:
+            tokens = await self.model.count_tokens(
+                system_msg + self.state.context[index:],
                 tools,
             )
-            # If reserved tokens exceed the limit
-            if reserved_tokens >= to_reserved_tokens:
-                break
-            msg_index -= 1
+            return tokens >= to_reserved_tokens
 
+        n_msgs = len(self.state.context)
+        msg_index = await _token_boundary(self.model, n_msgs, msg_limit)
         if msg_index < 0:
             return [], deepcopy(self.state.context)
 
@@ -3702,18 +3700,17 @@ class Agent:
         attempt_msg = deepcopy(boundary_msg)
 
         boundary_msg_content = boundary_msg.get_content_blocks()
-        block_index = len(boundary_msg_content) - 1
-        while block_index >= 0:
-            attempt_msg.content = boundary_msg_content[block_index:]
 
-            try_reserved = system_msg + [attempt_msg] + msgs_to_reserve
-            reserved_tokens = await self.model.count_tokens(
-                try_reserved,
+        async def block_limit(index: int) -> bool:
+            attempt_msg.content = boundary_msg_content[index:]
+            tokens = await self.model.count_tokens(
+                system_msg + [attempt_msg] + msgs_to_reserve,
                 tools,
             )
-            if reserved_tokens > to_reserved_tokens:
-                break
-            block_index -= 1
+            return tokens > to_reserved_tokens
+
+        n_blocks = len(boundary_msg_content)
+        block_index = await _token_boundary(self.model, n_blocks, block_limit)
 
         unfinished_block_indexes = [
             index

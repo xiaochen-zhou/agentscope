@@ -24,6 +24,7 @@ from agentscope.model import (
     StructuredResponse,
 )
 from agentscope.agent import Agent, ContextConfig, InjectionConfig
+from agentscope.agent._utils import _token_boundary
 from agentscope.event import ReplyEndEvent, ToolResultEndEvent
 from agentscope.exception import (
     ContentBlockedError,
@@ -312,6 +313,40 @@ class ContextCompressionTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         """The async setup method."""
+
+    async def test_split_matches_linear_scan(self) -> None:
+        """Keep the same suffix at exact budgets and rounded byte counts."""
+        model = MockModel()
+        agent = Agent(name="A", system_prompt="s", model=model)
+        agent.state.context = [
+            UserMsg("u", [TextBlock(text=t) for t in ("汉", "a", "b")])
+            for _ in range(13)
+        ]
+        split = agent._split_context_for_compression
+        for limit in (0, 1, 2, 3, 4.5, 7, 10, 13, 16, 17, 20):
+            with self.subTest(limit=limit):
+                actual = await split(limit, [])
+                counter = model.count_tokens
+                with patch.object(model, "count_tokens", wraps=counter):
+                    self.assertEqual(actual, await split(limit, []))
+
+    async def test_builtin_counter_probe_count(self) -> None:
+        """Bound probes for a long history without timing the split."""
+        probe = AsyncMock(side_effect=lambda i: i <= 100)
+        self.assertEqual(await _token_boundary(MockModel(), 1024, probe), 100)
+        self.assertLessEqual(probe.await_count, 21)
+
+    async def test_split_custom_counter_keeps_probe_order(self) -> None:
+        """A custom tokenizer may cross the budget only at length three."""
+        agent = Agent(name="A", system_prompt="s", model=MockModel())
+        history = [UserMsg("u", str(i)) for i in range(9)]
+        agent.state.context = history
+        count = AsyncMock(side_effect=lambda m, _: 11 if len(m) == 4 else 1)
+        with patch.object(agent.model, "count_tokens", count):
+            parts = await agent._split_context_for_compression(10, [])
+        sizes = [len(c.args[0]) for c in count.await_args_list]
+        self.assertEqual(sizes, [2, 3, 4, 4])
+        self.assertEqual(parts, (history[:-2], history[-2:]))
 
     async def test_split_function(self) -> None:
         """The template test."""
