@@ -2,6 +2,7 @@
 """Middleware system for AgentScope agents."""
 
 from ._base import MiddlewareBase
+from ._flight_recorder import FlightRecorderMiddleware
 from ._rag import RAGMiddleware
 from ._budget import ReplyBudgetControlMiddleware
 from ._longterm_memory import (
@@ -23,6 +24,7 @@ from ._steering_queue import (
 
 __all__ = [
     "MiddlewareBase",
+    "FlightRecorderMiddleware",
     "AgenticMemoryMiddleware",
     "Mem0Middleware",
     "ReMeMiddleware",
