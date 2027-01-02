@@ -9,7 +9,6 @@ from contextlib import aclosing, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -25,7 +24,9 @@ from ..event import (
     RequireUserConfirmEvent,
     ToolResultEndEvent,
 )
-from ..model import ChatResponse
+from ..model import ChatResponse, FinishedReason
+from ..replay import Entry, Tape
+from ..replay._store import _write_atomic
 
 if TYPE_CHECKING:
     from ..agent import Agent
@@ -41,10 +42,12 @@ class _Buffer:
         self.capacity = capacity
         self.budget = budget
         self.size = 0
+        self.seen = 0
 
-    def append(self, line: bytes) -> None:
+    def append(self, line: bytes | None) -> None:
         """Evict the oldest lines until the new one fits both limits."""
-        if len(line) > self.budget:
+        self.seen += 1
+        if line is None or len(line) > self.budget:
             return
         while (
             len(self.lines) >= self.capacity
@@ -75,17 +78,33 @@ def _encode(record: dict, limit: int) -> bytes | None:
         return None
 
 
-def _write_dump(directory: Path, lines: tuple[bytes, ...]) -> None:
-    """Publish a private, complete file without using IDs in the path."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stream = NamedTemporaryFile(dir=directory, delete=False)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            stream.writelines(lines)
-        temporary.replace(directory / f"flight-{uuid4().hex}.jsonl")
-    finally:
-        temporary.unlink(missing_ok=True)
+def _entry(row: dict) -> Entry:
+    """Project a retained, already redacted diagnostic onto the tape format."""
+    response = row.get("response")
+    if isinstance(response, dict) and "stop_reason" not in response:
+        # Go reads stop_reason. Keep the Python field for native consumers.
+        reason = response.get("finished_reason")
+        if reason == FinishedReason.COMPLETED:
+            has_call = any(
+                isinstance(block, dict) and block.get("type") == "tool_call"
+                for block in response.get("content", [])
+            )
+            response["stop_reason"] = "tool_calls" if has_call else "stop"
+        elif reason in (FinishedReason.LENGTH, FinishedReason.CONTENT_FILTER):
+            response["stop_reason"] = reason
+    return Entry(
+        index=row["index"],
+        agent_name=row["agent_name"],
+        model_name=row["model_name"],
+        reply_id=row.get("reply_id"),
+        timestamp=row["started_at"],
+        duration_ms=int(row["duration_ms"]),
+        messages=row.get("messages"),
+        tools=row.get("tools"),
+        response=response,
+        usage=row.get("usage"),
+        error=row.get("error_type"),
+    )
 
 
 class FlightRecorderMiddleware(MiddlewareBase):
@@ -147,7 +166,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
             "flight_recorder",
             default=None,
         )
-        self._last: tuple[bytes, ...] = ()
+        self._last: tuple[tuple[bytes, ...], int] = ((), 0)
 
     @property
     def last_records(self) -> list[dict]:
@@ -155,7 +174,39 @@ class FlightRecorderMiddleware(MiddlewareBase):
 
         Resuming after a human-in-the-loop pause starts a new invocation.
         """
-        return [json.loads(line) for line in self._last]
+        return [json.loads(line) for line in self._last[0]]
+
+    @property
+    def tape(self) -> Tape:
+        """Return a detached tape for the latest finished invocation.
+
+        Only retained, redacted model calls are exported. An entry may have
+        no payload when content capture is off or a size limit was reached.
+        Evicted or invalid records leave gaps in the original call indices.
+        """
+        lines, count = self._last
+        entries: list[Entry] = []
+        truncated = 0
+        for line in lines:
+            row = json.loads(line)
+            # A redactor can remove fields and very small budgets may leave
+            # only a truncation marker. Never reconstruct discarded content.
+            try:
+                entry = _entry(row)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if entries and entry.index <= entries[-1].index:
+                continue
+            entries.append(entry)
+            truncated += bool(row.get("truncated"))
+        return Tape(
+            metadata={
+                "capture_content": str(self._capture).lower(),
+                "omitted_entries": str(count - len(entries)),
+                "truncated_entries": str(truncated),
+            },
+            entries=entries,
+        )
 
     def _line(
         self,
@@ -248,7 +299,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
             raise
         finally:
             if finished:
-                self._last = tuple(records.lines)
+                self._last = (tuple(records.lines), records.seen)
                 if reason:
                     await self._dump(
                         records,
@@ -287,8 +338,8 @@ class FlightRecorderMiddleware(MiddlewareBase):
             )
             if meta:
                 await asyncio.to_thread(
-                    _write_dump,
-                    self._directory,
+                    _write_atomic,
+                    self._directory / f"flight-{uuid4().hex}.jsonl",
                     (meta, *records.lines, *events.lines),
                 )
         except Exception as exc:
@@ -338,6 +389,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
             )
         summary = {
             "type": "model_call",
+            "agent_name": agent.name,
             "reply_id": agent.state.reply_id,
             "model_name": getattr(
                 input_kwargs.get("current_model"),
@@ -355,6 +407,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
             error: Exception | None = None,
         ) -> None:
             with suppress(Exception):
+                summary["index"] = records.seen
                 summary["duration_ms"] = round(
                     (monotonic() - started) * 1000,
                     3,
@@ -369,6 +422,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
                             for key in (
                                 "input_tokens",
                                 "output_tokens",
+                                "time",
                                 "cache_input_tokens",
                                 "cache_creation_input_tokens",
                             )
@@ -382,8 +436,7 @@ class FlightRecorderMiddleware(MiddlewareBase):
                     if self._capture:
                         summary["truncated"] = True
                     line = self._line(summary)
-                if line:
-                    records.append(line)
+                records.append(line)
 
         try:
             result = await next_handler()

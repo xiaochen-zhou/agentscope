@@ -26,8 +26,9 @@ from agentscope.message import (
     UserMsg,
 )
 from agentscope.middleware import FlightRecorderMiddleware
-from agentscope.model import ChatResponse, ChatUsage
+from agentscope.model import ChatResponse, ChatUsage, FinishedReason
 from agentscope.permission import PermissionBehavior, PermissionDecision
+from agentscope.replay import FileStore
 from agentscope.tool import FunctionTool, ToolChunk, Toolkit
 from agentscope.types import ReplyFinishedReason
 
@@ -124,6 +125,19 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
         self.assertNotIn("private-", json.dumps(call))
         call["usage"]["input_tokens"] = -1
         self.assertEqual(recorder.last_records[0]["usage"]["input_tokens"], 7)
+        tape = recorder.tape
+        self.assertNotIn("private-", tape.to_json())
+        self.assertEqual(tape.metadata["capture_content"], "false")
+        (entry,) = tape.entries
+        self.assertEqual(entry.agent_name, "test")
+        self.assertEqual(entry.reply_id, msg.id)
+        self.assertEqual(entry.index, 0)
+        self.assertIsNone(entry.messages)
+        self.assertIsNone(entry.response)
+        self.assertIsInstance(entry.duration_ms, int)
+        self.assertEqual(entry.usage["time"], 0.1)
+        entry.usage["input_tokens"] = 123
+        self.assertEqual(recorder.tape.entries[0].usage["input_tokens"], 7)
 
     async def test_model_exception(self) -> None:
         """The same exception reaches the caller, its message stays private."""
@@ -138,6 +152,8 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
         self.assertNotIn("private-", json.dumps(rows))
         (call,) = recorder.last_records
         self.assertEqual(call["error_type"], "RuntimeError")
+        self.assertEqual(recorder.tape.entries[0].error, "RuntimeError")
+        self.assertNotIn("private-", recorder.tape.to_json())
         calls = [r for r in rows if r["type"] == "model_call"]
         self.assertEqual(calls, recorder.last_records)
 
@@ -288,6 +304,19 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
         self.assertIn("masked-schema", json.dumps(first["tools"]))
         self.assertIn("masked-argument", json.dumps(first["response"]))
         self.assertIn("masked-answer", json.dumps(last["response"]))
+        store = FileStore(self.root)
+        store.save("example", recorder.tape)
+        tape = store.load("example")
+        self.assertEqual(tape, recorder.tape)
+        self.assertEqual(tape.metadata["capture_content"], "true")
+        self.assertEqual(tape.entries[0].messages, first["messages"])
+        self.assertEqual(tape.entries[0].tools, first["tools"])
+        self.assertEqual(tape.entries[0].response["stop_reason"], "tool_calls")
+        self.assertEqual(
+            tape.entries[1].response,
+            {**last["response"], "stop_reason": "stop"},
+        )
+        self.assertNotIn("private-", tape.to_json())
         rows = self._dump()
         self.assertNotIn("private-", json.dumps(rows))
         events = [r for r in rows if r["type"] == "event"]
@@ -296,6 +325,37 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
             [r for r in rows if r["type"] == "model_call"],
             recorder.last_records,
         )
+
+    async def test_tape_stop_reason(self) -> None:
+        """Preserve incomplete generation when consumed by Go."""
+        for reason in (FinishedReason.LENGTH, FinishedReason.CONTENT_FILTER):
+            with self.subTest(reason=reason):
+                recorder = FlightRecorderMiddleware(capture_content=True)
+                answer = _answer()
+                answer.finished_reason = reason
+                await _agent(recorder, [answer]).reply(UserMsg("user", "hi"))
+                (entry,) = recorder.tape.entries
+                self.assertEqual(entry.response["finished_reason"], reason)
+                self.assertEqual(entry.response["stop_reason"], reason)
+                self.assertNotIn(
+                    "stop_reason",
+                    recorder.last_records[0]["response"],
+                )
+
+    async def test_tape_invalid_redacted_usage(self) -> None:
+        """A masked token count must not make the whole tape unreadable."""
+
+        def redact(line: str) -> str:
+            row = json.loads(line)
+            if row.get("index") == 0:
+                row["usage"]["input_tokens"] = "masked"
+            return json.dumps(row)
+
+        recorder = FlightRecorderMiddleware(redactor=redact)
+        await _agent(recorder, [_call(), _answer()]).reply(UserMsg("u", "hi"))
+        tape = recorder.tape
+        self.assertEqual([entry.index for entry in tape.entries], [1])
+        self.assertEqual(tape.metadata["omitted_entries"], "1")
 
     async def test_broken_redactor(self) -> None:
         """A redactor failure cannot expose content or replace model errors."""
@@ -328,6 +388,8 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await agent.reply(UserMsg("user", "private-prompt"))
         self.assertEqual(recorder.last_records, [])
+        self.assertEqual(recorder.tape.entries, [])
+        self.assertEqual(recorder.tape.metadata["omitted_entries"], "1")
         rows = self._dump()
         self.assertEqual(rows[0]["model_call_count"], 0)
         self.assertNotIn("private-", json.dumps(rows))
@@ -355,6 +417,11 @@ class FlightRecorderTest(IsolatedAsyncioTestCase):
         self.assertEqual(last["usage"]["output_tokens"], 2)
         self.assertTrue(last["truncated"])
         self.assertNotIn("response", last)
+        tape = recorder.tape
+        self.assertEqual([e.index for e in tape.entries], [1, 2])
+        self.assertEqual(tape.metadata["omitted_entries"], "1")
+        self.assertGreaterEqual(int(tape.metadata["truncated_entries"]), 1)
+        self.assertIsNone(tape.entries[-1].response)
 
     async def test_separate_byte_limits(self) -> None:
         """Measure actual JSONL bytes in each buffer including line breaks."""
